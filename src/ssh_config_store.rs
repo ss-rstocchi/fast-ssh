@@ -33,6 +33,13 @@ impl HostConfig {
     }
 
     pub fn insert(&mut self, key: &str, value: &str) {
+        if self
+            .options
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case(key) && v == value)
+        {
+            return;
+        }
         self.options.push((key.to_string(), value.to_string()));
     }
 }
@@ -53,6 +60,9 @@ struct ConfigParser {
     home: PathBuf,
     hosts: Vec<ParsedHost>,
     index: HashMap<String, usize>,
+    /// Files currently being parsed in the active `Include` chain, used to
+    /// break include cycles without duplicating directives.
+    active_includes: Vec<PathBuf>,
 }
 
 impl ConfigParser {
@@ -61,6 +71,7 @@ impl ConfigParser {
             home: home.to_path_buf(),
             hosts: Vec::new(),
             index: HashMap::new(),
+            active_includes: Vec::new(),
         }
     }
 
@@ -92,11 +103,16 @@ impl ConfigParser {
 
             if key.eq_ignore_ascii_case("host") {
                 let comment = Some(std::mem::take(&mut comment)).filter(|c| !c.is_empty());
-                current = value
+                current.clear();
+                for pattern in value
                     .split_whitespace()
                     .filter(|pattern| is_concrete_host(pattern))
-                    .map(|pattern| self.entry(pattern, comment.as_deref()))
-                    .collect();
+                {
+                    let idx = self.entry(pattern, comment.as_deref());
+                    if !current.contains(&idx) {
+                        current.push(idx);
+                    }
+                }
                 continue;
             }
 
@@ -119,8 +135,17 @@ impl ConfigParser {
     }
 
     fn parse_file(&mut self, path: &Path, depth: usize, enclosing: &[usize]) {
+        let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        if self.active_includes.contains(&canonical) {
+            return;
+        }
+
         match fs::read_to_string(path) {
-            Ok(contents) => self.parse(&contents, depth, enclosing),
+            Ok(contents) => {
+                self.active_includes.push(canonical);
+                self.parse(&contents, depth, enclosing);
+                self.active_includes.pop();
+            }
             // Like OpenSSH, a missing include is not an error
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => eprintln!("Warning: could not read {}: {}", path.display(), e),
@@ -202,47 +227,95 @@ fn is_concrete_host(pattern: &str) -> bool {
     !pattern.contains(['*', '?', '!'])
 }
 
-/// Expands `*` / `?` in the last path component, sorted like glob(3).
+/// Expands `*` / `?` in any path component, sorted like glob(3), skipping
+/// directories when globbed so `Include config.d/*` does not warn on subdirs.
 fn expand_file_glob(path: PathBuf) -> Vec<PathBuf> {
-    let (Some(parent), Some(pattern)) = (path.parent(), path.file_name().and_then(|n| n.to_str()))
-    else {
-        return vec![path];
-    };
-
-    if !pattern.contains(['*', '?']) {
+    let has_glob = path.components().any(|component| {
+        component
+            .as_os_str()
+            .to_str()
+            .is_some_and(|s| s.contains(['*', '?']))
+    });
+    if !has_glob {
         return vec![path];
     }
 
-    let Ok(entries) = fs::read_dir(parent) else {
-        return Vec::new();
-    };
+    let mut current: Vec<PathBuf> = vec![PathBuf::new()];
+    for component in path.components() {
+        let pattern = component
+            .as_os_str()
+            .to_str()
+            .filter(|s| s.contains(['*', '?']));
 
-    let mut paths: Vec<PathBuf> = entries
-        .filter_map(|entry| entry.ok())
-        .filter(|entry| {
-            entry.file_name().to_str().is_some_and(|name| {
-                // glob(3) does not let wildcards match a leading dot
-                (!name.starts_with('.') || pattern.starts_with('.'))
-                    && wildcard_match(pattern.as_bytes(), name.as_bytes())
-            })
-        })
-        .map(|entry| entry.path())
-        .collect();
-    paths.sort();
-    paths
+        if let Some(pattern) = pattern {
+            let mut next = Vec::new();
+            for base in &current {
+                let dir = if base.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    base.as_path()
+                };
+                let Ok(entries) = fs::read_dir(dir) else {
+                    continue;
+                };
+                let mut matched: Vec<PathBuf> = entries
+                    .filter_map(|entry| entry.ok())
+                    .filter(|entry| {
+                        entry.file_name().to_str().is_some_and(|name| {
+                            // glob(3) does not let wildcards match a leading dot
+                            (!name.starts_with('.') || pattern.starts_with('.'))
+                                && wildcard_match(pattern, name)
+                        })
+                    })
+                    .map(|entry| entry.path())
+                    .collect();
+                matched.sort();
+                next.extend(matched);
+            }
+            current = next;
+            if current.is_empty() {
+                break;
+            }
+        } else {
+            for base in &mut current {
+                base.push(component);
+            }
+        }
+    }
+
+    current.into_iter().filter(|p| p.is_file()).collect()
 }
 
-fn wildcard_match(pattern: &[u8], name: &[u8]) -> bool {
-    match (pattern.first(), name.first()) {
-        (None, None) => true,
-        (Some(b'*'), _) => {
-            wildcard_match(&pattern[1..], name)
-                || (!name.is_empty() && wildcard_match(pattern, &name[1..]))
+/// Iterative glob matcher over Unicode chars (`*` matches 0+ chars, `?`
+/// matches 1 char) in O(n*m) worst-case time without recursion.
+fn wildcard_match(pattern: &str, name: &str) -> bool {
+    let pat: Vec<char> = pattern.chars().collect();
+    let txt: Vec<char> = name.chars().collect();
+    let (mut p, mut t) = (0, 0);
+    let mut star_p: Option<usize> = None;
+    let mut star_t = 0;
+
+    while t < txt.len() {
+        if p < pat.len() && (pat[p] == '?' || pat[p] == txt[t]) {
+            p += 1;
+            t += 1;
+        } else if p < pat.len() && pat[p] == '*' {
+            star_p = Some(p);
+            star_t = t;
+            p += 1;
+        } else if let Some(sp) = star_p {
+            p = sp + 1;
+            star_t += 1;
+            t = star_t;
+        } else {
+            return false;
         }
-        (Some(b'?'), Some(_)) => wildcard_match(&pattern[1..], &name[1..]),
-        (Some(p), Some(n)) if p == n => wildcard_match(&pattern[1..], &name[1..]),
-        _ => false,
     }
+
+    while p < pat.len() && pat[p] == '*' {
+        p += 1;
+    }
+    p == pat.len()
 }
 
 #[derive(Debug, Clone)]
@@ -256,16 +329,17 @@ pub struct SshGroupItem {
 }
 
 impl SshGroupItem {
-    /// Group named in `full_name` (`group/name`), `None` for ungrouped hosts
-    /// and an empty group as in `/name`.
+    /// Group named in `full_name` (`group/name`), `None` for ungrouped hosts,
+    /// an empty group as in `/name`, and the reserved `Others` group.
     pub fn group(&self) -> Option<&str> {
         self.full_name
             .split_once('/')
             .map(|(group, _)| group)
-            .filter(|group| !group.is_empty())
+            .filter(|group| !group.is_empty() && *group != OTHERS_GROUP)
     }
 
     /// Char offset of the short `name` within `full_name`.
+    #[cfg(test)]
     pub fn name_offset(&self) -> usize {
         self.full_name.chars().count() - self.name.chars().count()
     }
@@ -292,6 +366,9 @@ impl SshConfigStore {
             .with_context(|| format!("Could not read SSH config at {}", config_path.display()))?;
 
         let mut parser = ConfigParser::new(&home);
+        if let Ok(canonical) = fs::canonicalize(&config_path) {
+            parser.active_includes.push(canonical);
+        }
         parser.parse(&contents, 0, &[]);
 
         let groups = create_ssh_groups(db, parser.hosts);
@@ -312,20 +389,24 @@ fn create_ssh_groups(db: &FileDatabase, hosts: Vec<ParsedHost>) -> Vec<SshGroup>
     let mut group_indices: HashMap<String, usize> = HashMap::new();
     group_indices.insert(OTHERS_GROUP.to_string(), 0);
 
-    for host in hosts {
-        let host_entry = db.get_host_values(&host.name).unwrap_or_else(|e| {
-            eprintln!(
-                "Warning: Failed to get database entry for '{}': {}",
-                host.name, e
-            );
-            HostDatabaseEntry::default()
+    let db_entries: Vec<HostDatabaseEntry> = db
+        .read_entries(|entries| {
+            hosts
+                .iter()
+                .map(|host| entries.get(&host.name).copied().unwrap_or_default())
+                .collect()
+        })
+        .unwrap_or_else(|e| {
+            eprintln!("Warning: Failed to read database entries: {}", e);
+            vec![HostDatabaseEntry::default(); hosts.len()]
         });
 
+    for (host, host_entry) in hosts.into_iter().zip(db_entries) {
         let (group_name, item_name) = match host.name.split_once('/') {
             // `Host /name` has no group to show
-            Some(("", item_name)) => (OTHERS_GROUP, item_name),
-            Some((group_name, item_name)) => (group_name, item_name),
-            None => (OTHERS_GROUP, host.name.as_str()),
+            Some(("", item_name)) => (OTHERS_GROUP, item_name.to_string()),
+            Some((group_name, item_name)) => (group_name, item_name.to_string()),
+            None => (OTHERS_GROUP, host.name.clone()),
         };
 
         let group_index = match group_indices.get(group_name) {
@@ -342,8 +423,8 @@ fn create_ssh_groups(db: &FileDatabase, hosts: Vec<ParsedHost>) -> Vec<SshGroup>
         };
 
         let group_item = SshGroupItem {
-            name: item_name.to_string(),
-            full_name: host.name.clone(),
+            name: item_name,
+            full_name: host.name,
             connection_count: host_entry.connection_count,
             last_used: host_entry.last_used_date,
             host_config: host.config,
@@ -602,10 +683,77 @@ Host epsilon
 
     #[test]
     fn test_wildcard_match() {
-        assert!(wildcard_match(b"*", b"anything"));
-        assert!(wildcard_match(b"*.conf", b"a.conf"));
-        assert!(wildcard_match(b"a?c", b"abc"));
-        assert!(!wildcard_match(b"*.conf", b"a.cfg"));
-        assert!(!wildcard_match(b"a?c", b"ac"));
+        assert!(wildcard_match("*", "anything"));
+        assert!(wildcard_match("*.conf", "a.conf"));
+        assert!(wildcard_match("a?c", "abc"));
+        assert!(!wildcard_match("*.conf", "a.cfg"));
+        assert!(!wildcard_match("a?c", "ac"));
+        // '?' matches a single Unicode character, not a single byte
+        assert!(wildcard_match("host-?.conf", "host-é.conf"));
+        assert!(!wildcard_match("host-?.conf", "host-ab.conf"));
+        // Multiple stars do not blow up exponentially
+        assert!(!wildcard_match(
+            "*a*a*a*a*a*a*a*a*a*a*b",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ));
+    }
+
+    #[test]
+    fn test_parse_glob_skips_dirs_and_supports_nested_globs() {
+        let home = temp_home();
+        let ssh_dir = home.join(".ssh");
+        fs::create_dir_all(ssh_dir.join("config.d").join("sub")).unwrap();
+        fs::write(ssh_dir.join("config.d").join("top.conf"), "Host top\n").unwrap();
+        fs::write(
+            ssh_dir.join("config.d").join("sub").join("nested.conf"),
+            "Host nested\n",
+        )
+        .unwrap();
+
+        let mut parser = ConfigParser::new(&home);
+        parser.parse("Include config.d/*\nInclude config.d/*/*.conf\n", 0, &[]);
+
+        assert_eq!(names(&parser.hosts), vec!["top", "nested"]);
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn test_parse_deduplicates_options_on_loops_and_repeated_patterns() {
+        let home = temp_home();
+        let ssh_dir = home.join(".ssh");
+        fs::write(
+            ssh_dir.join("loop"),
+            "Include loop\nHost looped\n    Port 2222\n",
+        )
+        .unwrap();
+
+        let mut parser = ConfigParser::new(&home);
+        parser.parse(
+            "Include loop\nHost alpha alpha\n    User deploy\n    LocalForward 8080 127.0.0.1:80\n    LocalForward 9090 127.0.0.1:90\n",
+            0,
+            &[],
+        );
+
+        let looped = parser.hosts.iter().find(|h| h.name == "looped").unwrap();
+        assert_eq!(looped.config.iter().count(), 1);
+
+        let alpha = parser.hosts.iter().find(|h| h.name == "alpha").unwrap();
+        assert_eq!(alpha.config.iter().count(), 3);
+
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn test_others_prefix_is_ungrouped() {
+        let item = SshGroupItem {
+            name: "server".to_string(),
+            full_name: "Others/server".to_string(),
+            connection_count: 0,
+            last_used: 0,
+            host_config: HostConfig::default(),
+            comment: None,
+        };
+        assert_eq!(item.group(), None);
+        assert_eq!(item.name_offset(), 7);
     }
 }

@@ -103,7 +103,21 @@ mod de {
             type Value = Option<Color>;
 
             fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-                formatter.write_str("a hex string in the format of '#ff0000'")
+                formatter.write_str("a hex string in the format of '#ff0000' or null")
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E>
+            where
+                E: Error,
+            {
+                Ok(None)
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E>
+            where
+                E: Error,
+            {
+                Ok(None)
             }
 
             fn visit_str<E>(self, s: &str) -> Result<Self::Value, E>

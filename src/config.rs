@@ -1,13 +1,21 @@
 use crate::Theme;
 use anyhow::{format_err, Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct Config {
+    #[serde(default, deserialize_with = "deserialize_theme_or_default")]
     pub theme: Theme,
+}
+
+fn deserialize_theme_or_default<'de, D>(deserializer: D) -> Result<Theme, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<Theme>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 pub fn resolve_config() -> Config {
@@ -169,6 +177,27 @@ mod tests {
         assert_eq!(config.theme.text_secondary(), tui::style::Color::White);
         assert_eq!(
             config.theme.border_color(),
+            tui::style::Color::Rgb(185, 103, 255)
+        );
+    }
+
+    #[test]
+    fn test_config_with_null_or_missing_theme_fields() {
+        let cfg = parse_config("{}").expect("empty mapping should use defaults");
+        assert_eq!(cfg.theme.text_secondary(), tui::style::Color::White);
+
+        let cfg = parse_config("theme:").expect("null theme should use defaults");
+        assert_eq!(cfg.theme.text_secondary(), tui::style::Color::White);
+
+        let cfg = parse_config("theme:\n    text_primary: \"#ff0000\"\n    text_secondary:\n    border_color: null")
+            .expect("null color fields should fall back to defaults");
+        assert_eq!(
+            cfg.theme.text_primary(),
+            tui::style::Color::Rgb(255, 0, 0)
+        );
+        assert_eq!(cfg.theme.text_secondary(), tui::style::Color::White);
+        assert_eq!(
+            cfg.theme.border_color(),
             tui::style::Color::Rgb(185, 103, 255)
         );
     }

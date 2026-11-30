@@ -28,9 +28,13 @@ pub fn init_terminal() -> Result<Tui> {
 }
 
 pub fn restore_terminal(terminal: &mut Tui) -> Result<()> {
-    disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
-    terminal.show_cursor()?;
+    let raw = disable_raw_mode();
+    let leave = execute!(terminal.backend_mut(), LeaveAlternateScreen);
+    let cursor = terminal.show_cursor();
+
+    raw?;
+    leave?;
+    cursor?;
     Ok(())
 }
 

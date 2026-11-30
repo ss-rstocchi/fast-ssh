@@ -3,11 +3,12 @@ use std::cell::OnceCell;
 use std::fs;
 use tui::text::Spans;
 use tui::widgets::TableState;
+use unicode_width::UnicodeWidthStr;
 
 use crate::{
     database::FileDatabase,
     searcher::{rank_matches, Searcher},
-    ssh_config_store::{SshConfigStore, SshGroup, SshGroupItem},
+    ssh_config_store::{SshConfigStore, SshGroup, SshGroupItem, RECENTS_GROUP},
 };
 
 const DEFAULT_HALF_PAGE_SIZE: usize = 10;
@@ -51,6 +52,11 @@ pub struct App {
     /// Recomputed only when the query changes, so rendering never re-runs the
     /// fuzzy search.
     search_matches: Vec<(usize, usize)>,
+    /// Widest display group name across `search_matches`, cached when the query
+    /// changes so rendering does not scan every match on every frame.
+    search_max_group_width: u16,
+    /// Widest display group name across the `Recents` group, computed once.
+    recents_max_group_width: u16,
     /// Group and host selected before entering search, restored when search
     /// exits without a selected result.
     search_origin: (usize, Option<usize>),
@@ -67,6 +73,21 @@ impl App {
     }
 
     fn from_parts(db: FileDatabase, scs: SshConfigStore) -> App {
+        let recents_max_group_width = scs
+            .groups
+            .first()
+            .filter(|group| group.name == RECENTS_GROUP)
+            .map(|group| {
+                group
+                    .items
+                    .iter()
+                    .map(|item| item.group().map_or(0, UnicodeWidthStr::width))
+                    .max()
+                    .unwrap_or(0)
+                    .min(usize::from(u16::MAX)) as u16
+            })
+            .unwrap_or(0);
+
         App {
             state: AppState::Normal,
             selected_group: 0,
@@ -86,6 +107,8 @@ impl App {
             pending_g: false,
             search_browsing: false,
             search_matches: Vec::new(),
+            search_max_group_width: 0,
+            recents_max_group_width,
             search_origin: (0, None),
             global_config_spans: OnceCell::new(),
         }
@@ -148,15 +171,34 @@ impl App {
                     .iter()
                     .collect()
             }
-            AppState::Searching => self
-                .search_matches
-                .get(start..end)
-                .unwrap_or_default()
-                .iter()
-                .filter_map(|&(group_idx, item_idx)| {
-                    self.scs.groups.get(group_idx)?.items.get(item_idx)
-                })
-                .collect(),
+            AppState::Searching => {
+                let len = self.search_matches.len();
+                self.search_matches
+                    .get(start.min(len)..end.min(len))
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(|&(group_idx, item_idx)| {
+                        self.scs.groups.get(group_idx)?.items.get(item_idx)
+                    })
+                    .collect()
+            }
+        }
+    }
+
+    /// Widest group name among the currently displayed cross-group list
+    /// (search results or `Recents`), cached to avoid scanning every frame.
+    #[inline]
+    pub fn max_group_width(&self) -> u16 {
+        match self.state {
+            AppState::Searching => self.search_max_group_width,
+            AppState::Normal
+                if self
+                    .get_selected_group()
+                    .is_some_and(|group| group.name == RECENTS_GROUP) =>
+            {
+                self.recents_max_group_width
+            }
+            AppState::Normal => 0,
         }
     }
 
@@ -196,6 +238,7 @@ impl App {
         self.searcher.clear_search();
         self.state = AppState::Normal;
         self.search_matches.clear();
+        self.search_max_group_width = 0;
         self.search_browsing = false;
         self.pending_g = false;
         self.selected_group = group_idx;
@@ -240,6 +283,16 @@ impl App {
         } else {
             Vec::new()
         };
+        self.search_max_group_width = self
+            .search_matches
+            .iter()
+            .filter_map(|&(group_idx, item_idx)| {
+                self.scs.groups.get(group_idx)?.items.get(item_idx)
+            })
+            .map(|item| item.group().map_or(0, UnicodeWidthStr::width))
+            .max()
+            .unwrap_or(0)
+            .min(usize::from(u16::MAX)) as u16;
     }
 
     /// Number of hosts matching the current search query.
@@ -451,5 +504,14 @@ pub(crate) mod tests {
 
         assert_eq!(app.selected_group, 1);
         assert_eq!(app.get_selected_item().unwrap().name, "web");
+    }
+
+    #[test]
+    fn test_get_items_range_clamps_in_search_mode() {
+        let mut app = test_app(groups());
+        app.enter_search_mode();
+        assert_eq!(app.get_items_range(0, 100).len(), 4);
+        assert_eq!(app.get_items_range(2, 100).len(), 2);
+        assert!(app.get_items_range(10, 20).is_empty());
     }
 }

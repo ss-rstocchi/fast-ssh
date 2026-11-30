@@ -164,35 +164,83 @@ impl FieldMatch {
     }
 }
 
-/// Matches a single (case-insensitive) token against one field value.
-fn match_field(token: &[char], value: &str) -> Option<FieldMatch> {
+/// A single whitespace-separated query token, carrying both its original text
+/// (so `sublime_fuzzy` rewards matching the user's actual casing) and its
+/// lowercased chars (for case-insensitive tier classification).
+pub struct SearchToken<'a> {
+    raw: &'a str,
+    lower: Vec<char>,
+}
+
+pub fn tokenize_query(query: &str) -> Vec<SearchToken<'_>> {
+    query
+        .split_whitespace()
+        .map(|raw| SearchToken {
+            raw,
+            lower: raw.chars().map(lowercase_char).collect(),
+        })
+        .collect()
+}
+
+/// Fast zero-allocation subsequence check used to reject non-matching fields
+/// before invoking `sublime_fuzzy::best_match` or allocating a `Vec<char>`.
+fn is_subsequence(needle: &[char], haystack: &str) -> bool {
+    let mut iter = needle.iter().copied();
+    let Some(mut target) = iter.next() else {
+        return false;
+    };
+    for ch in haystack.chars() {
+        if lowercase_char(ch) == target {
+            match iter.next() {
+                Some(next) => target = next,
+                None => return true,
+            }
+        }
+    }
+    false
+}
+
+/// Matches a single token against one field value. When `need_indices` is
+/// `false` (during ranking), skips allocating matched character indices.
+fn match_field(token: &SearchToken<'_>, value: &str, need_indices: bool) -> Option<FieldMatch> {
+    if token.lower.is_empty() || !is_subsequence(&token.lower, value) {
+        return None;
+    }
+
+    let fuzzy = best_match(token.raw, value)?;
+    let score = fuzzy.score();
+
     // One lowercase char per original char keeps indices aligned with `value`
     let field: Vec<char> = value.chars().map(lowercase_char).collect();
-    let fuzzy = best_match(&token.iter().collect::<String>(), value)?;
-    let score = fuzzy.score();
 
     let contiguous = |tier: Tier, start: usize| FieldMatch {
         tier,
         score,
-        indices: (start..start + token.len()).collect(),
+        indices: if need_indices {
+            (start..start + token.lower.len()).collect()
+        } else {
+            Vec::new()
+        },
     };
 
-    if field == token {
+    if field == token.lower {
         return Some(contiguous(Tier::Exact, 0));
     }
 
     let mut first_occurrence = None;
-    for start in 0..field.len().saturating_sub(token.len() - 1) {
-        if field[start..start + token.len()] != *token {
-            continue;
+    if field.len() >= token.lower.len() {
+        for start in 0..=field.len() - token.lower.len() {
+            if field[start..start + token.lower.len()] != token.lower[..] {
+                continue;
+            }
+            if start == 0 {
+                return Some(contiguous(Tier::Prefix, 0));
+            }
+            if !field[start - 1].is_alphanumeric() {
+                return Some(contiguous(Tier::WordStart, start));
+            }
+            first_occurrence.get_or_insert(start);
         }
-        if start == 0 {
-            return Some(contiguous(Tier::Prefix, 0));
-        }
-        if !field[start - 1].is_alphanumeric() {
-            return Some(contiguous(Tier::WordStart, start));
-        }
-        first_occurrence.get_or_insert(start);
     }
 
     Some(match first_occurrence {
@@ -200,16 +248,21 @@ fn match_field(token: &[char], value: &str) -> Option<FieldMatch> {
         None => FieldMatch {
             tier: Tier::Fuzzy,
             score,
-            indices: fuzzy.matched_indices().copied().collect(),
+            indices: if need_indices {
+                fuzzy.matched_indices().copied().collect()
+            } else {
+                Vec::new()
+            },
         },
     })
 }
 
-/// Best field match for one lowercased token; earlier fields win ties.
+/// Best field match for one token; earlier fields win ties.
 fn best_field(
-    token: &[char],
+    token: &SearchToken<'_>,
     item: &SshGroupItem,
     group_name: Option<&str>,
+    need_indices: bool,
 ) -> Option<(Field, FieldMatch)> {
     let fields = [
         (Field::Name, Some(item.name.as_str())),
@@ -221,7 +274,7 @@ fn best_field(
 
     let mut best: Option<(Field, FieldMatch)> = None;
     for (field, value) in fields {
-        let Some(found) = value.and_then(|value| match_field(token, value)) else {
+        let Some(found) = value.and_then(|value| match_field(token, value, need_indices)) else {
             continue;
         };
         if best
@@ -239,13 +292,6 @@ fn lowercase_char(c: char) -> char {
     c.to_lowercase().next().unwrap_or(c)
 }
 
-fn lowercase_tokens(query: &str) -> Vec<Vec<char>> {
-    query
-        .split_whitespace()
-        .map(|token| token.chars().map(lowercase_char).collect())
-        .collect()
-}
-
 /// Returns `(group index, item index)` pairs for every host matching `query`,
 /// ranked best-first. Recents are excluded. An empty query matches every host,
 /// most frequently/recently used first, so search then Enter reconnects to the
@@ -260,7 +306,7 @@ fn lowercase_tokens(query: &str) -> Vec<Vec<char>> {
 /// "Others" group of ungrouped hosts never matches by name. `now` is a Unix
 /// timestamp used for the frecency bonus.
 pub fn rank_matches(query: &str, groups: &[SshGroup], now: i64) -> Vec<(usize, usize)> {
-    let tokens = lowercase_tokens(query);
+    let tokens = tokenize_query(query);
 
     let mut scored: Vec<(usize, isize, i64, (usize, usize))> = Vec::new();
 
@@ -276,7 +322,7 @@ pub fn rank_matches(query: &str, groups: &[SshGroup], now: i64) -> Vec<(usize, u
             let mut score = frecency_bonus(item, now);
 
             for token in &tokens {
-                let Some((_, found)) = best_field(token, item, group_name) else {
+                let Some((_, found)) = best_field(token, item, group_name, false) else {
                     continue 'items;
                 };
                 tiers += found.tier as usize;
@@ -311,36 +357,6 @@ fn frecency_bonus(item: &SshGroupItem, now: i64) -> isize {
     bonus
 }
 
-/// Char indices in the item's `full_name` matched by the whitespace-separated
-/// tokens of `query`, sorted and deduplicated. Used to highlight search
-/// results. A token is highlighted only in the field it ranked by: the short
-/// name or the group prefix, and not at all for hostname/user/comment.
-pub fn highlight_indices(query: &str, item: &SshGroupItem) -> Vec<usize> {
-    let (group, offset) = group_prefix(item);
-    let mut indices = Vec::new();
-
-    for token in lowercase_tokens(query) {
-        match best_field(&token, item, group) {
-            Some((Field::Name, found)) => {
-                indices.extend(found.indices.iter().map(|idx| idx + offset))
-            }
-            Some((Field::Group, found)) => indices.extend(found.indices),
-            _ => {}
-        }
-    }
-
-    indices.sort_unstable();
-    indices.dedup();
-    indices
-}
-
-/// For grouped hosts the displayed name is `group/short-name`. Returns the
-/// group and the char offset of the short name, so the group prefix and the
-/// short name are matched separately, as during ranking.
-fn group_prefix(item: &SshGroupItem) -> (Option<&str>, usize) {
-    (item.group(), item.name_offset())
-}
-
 /// A hostname, user or comment that a query token ranked by, shown next to the
 /// host name to explain matches the name itself cannot.
 #[derive(Debug, PartialEq, Eq)]
@@ -350,47 +366,96 @@ pub struct MatchHint<'a> {
     pub indices: Vec<usize>,
 }
 
-/// One hint per non-name field that some token of `query` ranked by, in
-/// field order.
-pub fn match_hints<'a>(query: &str, item: &'a SshGroupItem) -> Vec<MatchHint<'a>> {
-    let (group, _) = group_prefix(item);
+/// Combined name/group highlight indices and non-name match hints for one
+/// visible search result, computed in a single pass over `tokens`.
+#[derive(Debug, Default)]
+pub struct MatchHighlights<'a> {
+    pub name_indices: Vec<usize>,
+    pub group_indices: Vec<usize>,
+    pub hints: Vec<MatchHint<'a>>,
+}
+
+/// Computes highlight indices for the short name and group prefix plus match
+/// hints for hostname/user/comment in one pass over pre-tokenized `tokens`.
+pub fn item_highlights<'a>(
+    tokens: &[SearchToken<'_>],
+    item: &'a SshGroupItem,
+) -> MatchHighlights<'a> {
+    let group = item.group();
+    let mut name_indices = Vec::new();
+    let mut group_indices = Vec::new();
     let mut hints: Vec<(Field, MatchHint<'a>)> = Vec::new();
 
-    for token in lowercase_tokens(query) {
-        let Some((field, found)) = best_field(&token, item, group) else {
-            continue;
-        };
-        let value = match field {
-            Field::HostName => item.host_config.get("HostName"),
-            Field::User => item.host_config.get("User"),
-            Field::Comment => item.comment.as_deref(),
-            Field::Name | Field::Group => None,
-        };
-        let Some(value) = value else {
+    for token in tokens {
+        let Some((field, found)) = best_field(token, item, group, true) else {
             continue;
         };
 
-        match hints.iter_mut().find(|(existing, _)| *existing == field) {
-            Some((_, hint)) => hint.indices.extend(found.indices),
-            None => hints.push((
-                field,
-                MatchHint {
-                    value,
-                    indices: found.indices,
-                },
-            )),
+        match field {
+            Field::Name => name_indices.extend(found.indices),
+            Field::Group => group_indices.extend(found.indices),
+            Field::HostName | Field::User | Field::Comment => {
+                let value = match field {
+                    Field::HostName => item.host_config.get("HostName"),
+                    Field::User => item.host_config.get("User"),
+                    Field::Comment => item.comment.as_deref(),
+                    Field::Name | Field::Group => None,
+                };
+                let Some(value) = value else {
+                    continue;
+                };
+
+                match hints.iter_mut().find(|(existing, _)| *existing == field) {
+                    Some((_, hint)) => hint.indices.extend(found.indices),
+                    None => hints.push((
+                        field,
+                        MatchHint {
+                            value,
+                            indices: found.indices,
+                        },
+                    )),
+                }
+            }
         }
     }
 
+    name_indices.sort_unstable();
+    name_indices.dedup();
+    group_indices.sort_unstable();
+    group_indices.dedup();
     hints.sort_by_key(|(field, _)| *field as u8);
-    hints
+    let hints = hints
         .into_iter()
         .map(|(_, mut hint)| {
             hint.indices.sort_unstable();
             hint.indices.dedup();
             hint
         })
-        .collect()
+        .collect();
+
+    MatchHighlights {
+        name_indices,
+        group_indices,
+        hints,
+    }
+}
+
+#[cfg(test)]
+fn highlight_indices(query: &str, item: &SshGroupItem) -> Vec<usize> {
+    let tokens = tokenize_query(query);
+    let highlights = item_highlights(&tokens, item);
+    let offset = item.name_offset();
+    let mut indices = highlights.group_indices;
+    indices.extend(highlights.name_indices.into_iter().map(|idx| idx + offset));
+    indices.sort_unstable();
+    indices.dedup();
+    indices
+}
+
+#[cfg(test)]
+fn match_hints<'a>(query: &str, item: &'a SshGroupItem) -> Vec<MatchHint<'a>> {
+    let tokens = tokenize_query(query);
+    item_highlights(&tokens, item).hints
 }
 
 #[cfg(test)]
@@ -471,8 +536,11 @@ mod tests {
     }
 
     fn tier(token: &str, value: &str) -> Option<Tier> {
-        let token: Vec<char> = token.chars().map(lowercase_char).collect();
-        match_field(&token, value).map(|found| found.tier)
+        let token = SearchToken {
+            raw: token,
+            lower: token.chars().map(lowercase_char).collect(),
+        };
+        match_field(&token, value, true).map(|found| found.tier)
     }
 
     #[test]
@@ -484,13 +552,48 @@ mod tests {
         assert_eq!(tier("db", "web-dev-backup"), Some(Tier::Fuzzy));
         assert_eq!(tier("prod", "staging-db"), None);
         assert_eq!(tier("toolong", "short"), None);
+        assert_eq!(tier("", "anything"), None);
     }
 
     #[test]
     fn test_match_field_contiguous_indices() {
-        let token: Vec<char> = "web".chars().collect();
-        let found = match_field(&token, "my-web").unwrap();
+        let token = SearchToken {
+            raw: "web",
+            lower: "web".chars().collect(),
+        };
+        let found = match_field(&token, "my-web", true).unwrap();
         assert_eq!(found.indices, vec![3, 4, 5]);
+    }
+
+    #[test]
+    fn test_rank_matches_respects_query_case_bonus() {
+        let groups = vec![make_group(
+            "Hosts",
+            vec![make_item("prod", 0), make_item("PROD", 0)],
+        )];
+        assert_eq!(rank_matches("PROD", &groups, 0), vec![(0, 1), (0, 0)]);
+        assert_eq!(rank_matches("prod", &groups, 0), vec![(0, 0), (0, 1)]);
+    }
+
+    #[test]
+    fn test_others_prefixed_host_highlights_consistently() {
+        let mut item = make_item("prod", 0);
+        item.full_name = "Others/prod".to_string();
+
+        // "o" should highlight "o" in "prod" (at index 9 of "Others/prod"),
+        // not falsely match the reserved "Others" prefix.
+        assert_eq!(highlight_indices("o", &item), vec![9]);
+
+        item.host_config.insert("HostName", "other.internal");
+        // "other" matches HostName and produces a hint instead of being
+        // swallowed by the reserved "Others" prefix.
+        assert_eq!(
+            match_hints("other", &item),
+            vec![MatchHint {
+                value: "other.internal",
+                indices: vec![0, 1, 2, 3, 4],
+            }]
+        );
     }
 
     #[test]

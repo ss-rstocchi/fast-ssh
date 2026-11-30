@@ -27,6 +27,9 @@ pub struct AppLayout {
     pub dense: bool,
 }
 
+/// Width of the top-right help box (`"'?' Show help"` + 2 border cols).
+const HELP_BOX_WIDTH: u16 = 15;
+
 pub fn create_layout(app: &App, frame: &mut Frame<CrosstermBackend<Stdout>>) -> AppLayout {
     let size = frame.size();
     let narrow = size.width < NARROW_WIDTH;
@@ -53,9 +56,9 @@ pub fn create_layout(app: &App, frame: &mut Frame<CrosstermBackend<Stdout>>) -> 
             .direction(Direction::Horizontal)
             .constraints(
                 [
-                    Constraint::Percentage(80),
+                    Constraint::Min(0),
                     Constraint::Length(2),
-                    Constraint::Length(10),
+                    Constraint::Length(HELP_BOX_WIDTH),
                 ]
                 .as_ref(),
             )
@@ -64,53 +67,69 @@ pub fn create_layout(app: &App, frame: &mut Frame<CrosstermBackend<Stdout>>) -> 
     };
 
     let gap = u16::from(!short);
-    let (direction, constraints) = match (narrow, app.show_help) {
-        (false, false) => (
-            Direction::Horizontal,
-            vec![
-                Constraint::Percentage(50),
-                Constraint::Length(2),
-                Constraint::Percentage(50),
-            ],
-        ),
-        (false, true) => (
-            Direction::Horizontal,
-            vec![
-                Constraint::Percentage(40),
-                Constraint::Length(2),
-                Constraint::Percentage(30),
-                Constraint::Length(2),
-                Constraint::Percentage(30),
-            ],
-        ),
+    let inner_width = base_chunk[1].width;
+    let inner_height = base_chunk[1].height.saturating_sub(gap.saturating_mul(2));
+
+    let (chunks_bot, config_area, shortcuts_area) = match (narrow, app.show_help) {
+        (false, false) => {
+            let usable = inner_width.saturating_sub(2);
+            let left = usable / 2;
+            let right = usable - left;
+            let chunks = Layout::default()
+                .direction(Direction::Horizontal)
+                .vertical_margin(gap)
+                .constraints([
+                    Constraint::Length(left),
+                    Constraint::Length(2),
+                    Constraint::Length(right),
+                ])
+                .split(base_chunk[1]);
+            (chunks[0], Some(chunks[2]), None)
+        }
+        (false, true) => {
+            let usable = inner_width.saturating_sub(4);
+            let hosts = (u32::from(usable) * 40 / 100) as u16;
+            let config = (u32::from(usable) * 30 / 100) as u16;
+            let shortcuts = usable.saturating_sub(hosts + config);
+            let chunks = Layout::default()
+                .direction(Direction::Horizontal)
+                .vertical_margin(gap)
+                .constraints([
+                    Constraint::Length(hosts),
+                    Constraint::Length(2),
+                    Constraint::Length(config),
+                    Constraint::Length(2),
+                    Constraint::Length(shortcuts),
+                ])
+                .split(base_chunk[1]);
+            (chunks[0], Some(chunks[2]), Some(chunks[4]))
+        }
         // Stacked: the shortcuts panel replaces the config pane
-        (true, _) => (
-            Direction::Vertical,
-            vec![
-                Constraint::Percentage(60),
-                Constraint::Length(gap),
-                Constraint::Percentage(40),
-            ],
-        ),
-    };
-
-    let chunks_bot = Layout::default()
-        .direction(direction)
-        .vertical_margin(gap)
-        .constraints(constraints.as_slice())
-        .split(base_chunk[1]);
-
-    let (config_area, shortcuts_area) = match (narrow, app.show_help) {
-        (false, false) => (Some(chunks_bot[2]), None),
-        (false, true) => (Some(chunks_bot[2]), Some(chunks_bot[4])),
-        (true, false) => (Some(chunks_bot[2]), None),
-        (true, true) => (None, Some(chunks_bot[2])),
+        (true, show_help) => {
+            let usable = inner_height.saturating_sub(gap);
+            let hosts = (u32::from(usable) * 60 / 100) as u16;
+            let bottom = usable.saturating_sub(hosts);
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .vertical_margin(gap)
+                .constraints([
+                    Constraint::Length(hosts),
+                    Constraint::Length(gap),
+                    Constraint::Length(bottom),
+                ])
+                .split(base_chunk[1]);
+            if show_help {
+                (chunks[0], None, Some(chunks[2]))
+            } else {
+                (chunks[0], Some(chunks[2]), None)
+            }
+        }
     };
 
     AppLayout {
         groups_area,
         help_area,
-        hosts_area: chunks_bot[0],
+        hosts_area: chunks_bot,
         config_area,
         shortcuts_area,
         version_area: base_chunk[2],

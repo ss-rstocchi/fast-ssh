@@ -2,14 +2,11 @@ use super::block;
 use crate::{
     app::{App, AppState},
     get_theme,
-    searcher::{highlight_indices, match_hints},
+    searcher::{item_highlights, tokenize_query, MatchHint},
     ssh_config_store::{SshGroupItem, RECENTS_GROUP},
 };
 use chrono::{DateTime, Local};
-use std::{
-    io::Stdout,
-    time::{Duration, UNIX_EPOCH},
-};
+use std::io::Stdout;
 use tui::{
     backend::CrosstermBackend,
     layout::{Constraint, Rect},
@@ -161,7 +158,8 @@ impl HostsWidget {
 
         // Keep the selected row inside the viewport without rebuilding the
         // whole table: only rows in `[start, end)` are materialized.
-        let mut start = app.hosts_offset.min(total.saturating_sub(1));
+        let max_start = total.saturating_sub(capacity);
+        let mut start = app.hosts_offset.min(max_start);
         if selected < start {
             start = selected;
         } else if selected >= start + capacity {
@@ -172,21 +170,15 @@ impl HostsWidget {
         let end = (start + capacity).min(total);
         let items = app.get_items_range(start, end);
 
-        // Measured over every result, not just the visible page, so the
-        // column keeps its width while scrolling
+        // Cached across the full result set so the column keeps its width
+        // while scrolling without scanning every host on every frame.
         let group_width = if show_groups {
-            app.get_items_range(0, total)
-                .iter()
-                .map(|item| split_group(item).0.width())
-                .max()
-                // Never narrower than the "Group" header
-                .map_or(0, |width| {
-                    if width == 0 {
-                        0
-                    } else {
-                        width.max(GROUP_HEADER.width())
-                    }
-                }) as u16
+            let width = app.max_group_width();
+            if width == 0 {
+                0
+            } else {
+                width.max(GROUP_HEADER.width() as u16)
+            }
         } else {
             0
         };
@@ -271,26 +263,21 @@ impl HostsWidget {
         dense: bool,
     ) -> Vec<Row<'static>> {
         let style = Style::default();
-        let query = search_query.filter(|query| !query.trim().is_empty());
+        let tokens = search_query
+            .filter(|query| !query.trim().is_empty())
+            .map(tokenize_query);
+
         items
             .iter()
             .map(|item| {
-                // Matched chars index into `full_name`, i.e. "group/name"
-                let indices = query.map_or_else(Vec::new, |query| highlight_indices(query, item));
-                let (group, name_offset) = split_group(item);
-
-                let name_indices: Vec<usize> = indices
-                    .iter()
-                    .filter_map(|idx| idx.checked_sub(name_offset))
-                    .collect();
-                let group_indices: Vec<usize> = indices
-                    .iter()
-                    .copied()
-                    .filter(|&idx| idx < group.chars().count())
-                    .collect();
+                let highlights = tokens
+                    .as_deref()
+                    .map(|tokens| item_highlights(tokens, item))
+                    .unwrap_or_default();
+                let group = item.group().unwrap_or_default();
                 let group_spans = HostsWidget::highlighted_spans(
                     group,
-                    &group_indices,
+                    &highlights.group_indices,
                     Style::default().add_modifier(Modifier::DIM),
                 );
 
@@ -316,9 +303,8 @@ impl HostsWidget {
                 let mut cells = vec![HostsWidget::host_name_cell(
                     prefix,
                     &item.name,
-                    &name_indices,
-                    query,
-                    item,
+                    &highlights.name_indices,
+                    &highlights.hints,
                     columns.name_width,
                 )];
                 if columns.group_width > 0 {
@@ -348,8 +334,7 @@ impl HostsWidget {
         prefix: Vec<Span<'static>>,
         displayed: &str,
         indices: &[usize],
-        query: Option<&str>,
-        item: &SshGroupItem,
+        hints: &[MatchHint<'_>],
         width: u16,
     ) -> Cell<'static> {
         let width = width as usize;
@@ -360,10 +345,10 @@ impl HostsWidget {
             width.saturating_sub(prefix_width),
         ));
 
-        if let Some(query) = query {
+        if !hints.is_empty() {
             let hint_style = Style::default().add_modifier(Modifier::DIM);
             let mut used: usize = spans.iter().map(|span| span.content.width()).sum();
-            for hint in match_hints(query, item) {
+            for hint in hints {
                 let hint_width = SEPARATOR.width() + hint.value.width();
                 if used + hint_width > width {
                     break;
@@ -424,20 +409,16 @@ impl HostsWidget {
             return "Never".to_string();
         }
 
-        let d = UNIX_EPOCH + Duration::from_secs(item.last_used as u64);
-        let dt = DateTime::<Local>::from(d);
+        let Some(utc) = DateTime::from_timestamp(item.last_used, 0) else {
+            return "Never".to_string();
+        };
+        let dt = utc.with_timezone(&Local);
         dt.format("%D %R").to_string()
     }
 }
 
 const SEPARATOR: &str = " · ";
 const GROUP_HEADER: &str = "Group";
-
-/// The group of a grouped host and the char offset of its short name within
-/// `full_name`; `("", 0)` for ungrouped hosts.
-fn split_group(item: &SshGroupItem) -> (&str, usize) {
-    (item.group().unwrap_or_default(), item.name_offset())
-}
 
 /// Cuts `spans` to `max_width` terminal columns, ending with `…` when
 /// anything was cut, so truncated names are visibly truncated.
@@ -523,5 +504,18 @@ mod tests {
         assert_eq!(fit(52, 18), (23, 18, false, true, 1));
         assert_eq!(fit(45, 18), (20, 14, false, true, 1));
         assert_eq!(fit(35, 18), (25, 0, false, true, 1));
+    }
+
+    #[test]
+    fn test_format_last_used_date_out_of_range_does_not_panic() {
+        let item = SshGroupItem {
+            name: "host".to_string(),
+            full_name: "host".to_string(),
+            connection_count: 1,
+            last_used: i64::MAX,
+            host_config: Default::default(),
+            comment: None,
+        };
+        assert_eq!(HostsWidget::format_last_used_date(&item), "Never");
     }
 }

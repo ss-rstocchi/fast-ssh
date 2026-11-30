@@ -4,7 +4,6 @@ version = "0.8.0"
 license = "MIT"
 description = "Quicky connect to your servers by navigating through your SSH config."
 readme = "README.md"
-homepage = "https://github.com/Julien-R44/fast-ssh"
 repository = "https://github.com/Julien-R44/fast-ssh"
 keywords = ["cli", "tui", "ssh", "ssh-config"]
 categories = ["command-line-utilities", "config"]
@@ -13,7 +12,7 @@ edition = "2021"
 
 [dependencies]
 tui = { version = "0.19.0", default-features = false, features = ['crossterm'] }
-crossterm = "0.27.0"
+crossterm = "0.25.0"
 rustbreak = { version = "2.0.0", features = ["ron_enc"] }
 dirs = "5.0.1"
 serde = "1.0.199"

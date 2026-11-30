@@ -16,16 +16,16 @@ const MORE_RIGHT: &str = "›";
 pub struct GroupsWidget {}
 
 impl GroupsWidget {
-    /// Group tabs in config order. When they do not all fit, a window that
-    /// contains the selected group is shown, with `‹`/`›` marking hidden
-    /// groups on either side.
+    /// Group tabs. When they do not all fit, a window that contains the
+    /// selected group is shown, with `‹`/`›` marking hidden groups on either
+    /// side.
     pub fn render(app: &App, area: Rect, frame: &mut Frame<CrosstermBackend<Stdout>>) {
         let theme = get_theme();
-        let names: Vec<&str> = app.scs.groups.iter().map(|g| g.name.as_str()).collect();
-        let title = format!(" Groups {}/{} ", app.selected_group + 1, names.len());
+        let groups = &app.scs.groups;
+        let title = format!(" Groups {}/{} ", app.selected_group + 1, groups.len());
         let block = block::new(&title);
 
-        let widths: Vec<usize> = names.iter().map(|name| name.width()).collect();
+        let widths: Vec<usize> = groups.iter().map(|g| g.name.width()).collect();
         let visible = visible_window(
             &widths,
             app.selected_group,
@@ -51,9 +51,9 @@ impl GroupsWidget {
             } else {
                 plain
             };
-            spans.push(Span::styled(format!(" {} ", names[idx]), style));
+            spans.push(Span::styled(format!(" {} ", groups[idx].name), style));
         }
-        if visible.end < names.len() {
+        if visible.end < groups.len() {
             spans.push(Span::styled(MORE_RIGHT, plain));
         }
 
@@ -64,27 +64,32 @@ impl GroupsWidget {
 
 /// Range of tabs, given their title `widths`, that fits in `available`
 /// columns and contains `selected`: starts at the first tab when possible,
-/// otherwise ends at `selected`. Each tab is padded by a space on both sides,
-/// tabs are separated by a divider, and a column is kept for each `‹`/`›`
-/// marker of hidden tabs.
+/// otherwise ends at `selected` (expanding right if space remains). Each tab
+/// is padded by a space on both sides, tabs are separated by a divider, and a
+/// column is kept for each `‹`/`›` marker of hidden tabs. Runs in O(n).
 fn visible_window(widths: &[usize], selected: usize, available: usize) -> Range<usize> {
-    if widths.is_empty() {
+    let n = widths.len();
+    if n == 0 {
         return 0..0;
     }
-    let selected = selected.min(widths.len() - 1);
+    let selected = selected.min(n - 1);
 
-    let width = |range: &Range<usize>| {
-        usize::from(range.start > 0)
-            + range.clone().map(|idx| widths[idx] + 2).sum::<usize>()
-            + range.len().saturating_sub(1)
-            + usize::from(range.end < widths.len())
-    };
-    // Largest end such that `start..end` fits, at least one tab
+    // Largest `end` in `start + 1..=n` such that `start..end` fits, at least one tab.
     let fits_from = |start: usize| {
-        (start + 1..=widths.len())
-            .filter(|&end| width(&(start..end)) <= available)
-            .max()
-            .unwrap_or(start + 1)
+        let left_marker = usize::from(start > 0);
+        let mut tabs_and_dividers = 0usize;
+        let mut best_end = start + 1;
+        for (offset, &w) in widths[start..].iter().enumerate() {
+            let end = start + offset + 1;
+            tabs_and_dividers += w + 2 + usize::from(offset > 0);
+            let right_marker = usize::from(end < n);
+            if left_marker + tabs_and_dividers + right_marker <= available {
+                best_end = end;
+            } else if end > start + 1 {
+                break;
+            }
+        }
+        best_end
     };
 
     let end = fits_from(0);
@@ -92,11 +97,23 @@ fn visible_window(widths: &[usize], selected: usize, available: usize) -> Range<
         return 0..end;
     }
 
-    // Walk back from the selected tab while the window still reaches it
+    // Walk back from `selected` while `start..=selected` still fits (including
+    // the right marker if tabs follow `selected`).
+    let right_marker = usize::from(selected + 1 < n);
+    let mut tabs_and_dividers = widths[selected] + 2;
     let mut start = selected;
-    while start > 0 && fits_from(start - 1) > selected {
-        start -= 1;
+    while start > 0 {
+        let next_start = start - 1;
+        let next_tabs = tabs_and_dividers + widths[next_start] + 2 + 1;
+        let left_marker = usize::from(next_start > 0);
+        if left_marker + next_tabs + right_marker <= available {
+            tabs_and_dividers = next_tabs;
+            start = next_start;
+        } else {
+            break;
+        }
     }
+
     start..fits_from(start).max(selected + 1)
 }
 

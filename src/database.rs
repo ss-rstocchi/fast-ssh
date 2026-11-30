@@ -1,7 +1,8 @@
 use anyhow::{Context, Result};
-use rustbreak::{deser::Ron, PathDatabase, RustbreakError};
+use rustbreak::{deser::Ron, error::BackendError, PathDatabase, RustbreakError};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 /// Saves go through a temp file + rename, so a crash mid-save cannot
@@ -57,11 +58,20 @@ impl FileDatabase {
         }
     }
 
+    pub fn read_entries<F, R>(&self, f: F) -> Result<R, RustbreakError>
+    where
+        F: FnOnce(&HashMap<String, HostDatabaseEntry>) -> R,
+    {
+        self.db.read(f)
+    }
+
+    #[cfg(test)]
     pub fn get_host_values(&self, host_key: &str) -> Result<HostDatabaseEntry, RustbreakError> {
         self.db
             .read(|db| db.get(host_key).copied().unwrap_or_default())
     }
 
+    #[cfg(test)]
     pub fn save_host_values(
         &self,
         host_key: &str,
@@ -81,15 +91,45 @@ impl FileDatabase {
         self.db.save()?;
         Ok(())
     }
+
+    /// Reloads the latest state from disk so concurrent sessions are not
+    /// clobbered, increments the host's connection count, and saves atomically.
+    pub fn record_connection(
+        &self,
+        host_key: &str,
+        last_used_date: i64,
+    ) -> Result<(), RustbreakError> {
+        match self.db.load() {
+            Ok(()) => {}
+            Err(RustbreakError::Backend(BackendError::Io(ref err)))
+                if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+
+        self.db.write(|db| {
+            let entry = db.entry(host_key.to_owned()).or_default();
+            entry.connection_count = entry.connection_count.saturating_add(1);
+            entry.last_used_date = last_used_date;
+        })?;
+
+        self.db.save()?;
+        Ok(())
+    }
 }
 
 /// First of `<path>.bak`, `<path>.bak.1`, ... that does not exist yet, so an
 /// earlier backup is never overwritten.
 fn free_backup_path(path: &Path) -> PathBuf {
-    let base = format!("{}.bak", path.display());
+    let mut base: OsString = path.as_os_str().to_os_string();
+    base.push(".bak");
+
     std::iter::once(PathBuf::from(&base))
-        .chain((1..).map(|n| PathBuf::from(format!("{base}.{n}"))))
-        .find(|candidate| !candidate.exists())
+        .chain((1..).map(|n| {
+            let mut candidate = base.clone();
+            candidate.push(format!(".{n}"));
+            PathBuf::from(candidate)
+        }))
+        .find(|candidate| candidate.symlink_metadata().is_err())
         .expect("unbounded candidate list")
 }
 
@@ -230,6 +270,41 @@ mod tests {
         let entry = db.get_host_values("persistent-host").expect("read failed");
         assert_eq!(entry.connection_count, 99);
         assert_eq!(entry.last_used_date, 9999);
+
+        cleanup_test_db(&path);
+    }
+
+    #[test]
+    fn test_record_connection_preserves_concurrent_updates() {
+        let path = get_test_db_path();
+        let db1 = FileDatabase::new(&path).expect("failed to create db1");
+        let db2 = FileDatabase::new(&path).expect("failed to create db2");
+
+        db1.record_connection("host-a", 1000).unwrap();
+        db2.record_connection("host-b", 2000).unwrap();
+        db1.record_connection("host-b", 3000).unwrap();
+
+        let reloaded = FileDatabase::new(&path).expect("failed to reopen db");
+        let a = reloaded.get_host_values("host-a").unwrap();
+        let b = reloaded.get_host_values("host-b").unwrap();
+        assert_eq!(a.connection_count, 1);
+        assert_eq!(a.last_used_date, 1000);
+        assert_eq!(b.connection_count, 2);
+        assert_eq!(b.last_used_date, 3000);
+
+        cleanup_test_db(&path);
+    }
+
+    #[test]
+    fn test_record_connection_saturates_count() {
+        let path = get_test_db_path();
+        let db = FileDatabase::new(&path).expect("failed to create db");
+        db.save_host_values("host", i64::MAX, 10).unwrap();
+        db.record_connection("host", 20).unwrap();
+
+        let entry = db.get_host_values("host").unwrap();
+        assert_eq!(entry.connection_count, i64::MAX);
+        assert_eq!(entry.last_used_date, 20);
 
         cleanup_test_db(&path);
     }
